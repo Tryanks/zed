@@ -1,4 +1,4 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
+use crate::{FontId, FontRun, Pixels, SharedString, TextRun, TextSystem, px};
 use collections::HashMap;
 use std::{borrow::Cow, iter, sync::Arc};
 
@@ -52,7 +52,35 @@ impl LineWrapper {
         let mut index = 0;
         let mut candidates = fragments
             .iter()
-            .flat_map(move |fragment| fragment.wrap_boundary_candidates())
+            .flat_map(|fragment| match fragment {
+                LineFragment::Text { text } => {
+                    let layout = self.text_system.platform_text_system.layout_line(
+                        text,
+                        self.font_size,
+                        &[FontRun {
+                            len: text.len(),
+                            font_id: self.font_id,
+                        }],
+                    );
+                    text.char_indices()
+                        .map(|(ix, character)| {
+                            let next_ix = ix + character.len_utf8();
+                            WrapBoundaryCandidate::Char {
+                                character,
+                                width: layout.x_for_index(next_ix) - layout.x_for_index(ix),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                }
+                LineFragment::Element { width, len_utf8 } => {
+                    vec![WrapBoundaryCandidate::Element {
+                        width: *width,
+                        len_utf8: *len_utf8,
+                    }]
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
             .peekable();
         iter::from_fn(move || {
             for candidate in candidates.by_ref() {
@@ -60,7 +88,10 @@ impl LineWrapper {
                 index += candidate.len_utf8();
                 let mut new_prev_c = prev_c;
                 let item_width = match candidate {
-                    WrapBoundaryCandidate::Char { character: c } => {
+                    WrapBoundaryCandidate::Char {
+                        character: c,
+                        width: character_width,
+                    } => {
                         if c == '\n' {
                             continue;
                         }
@@ -84,7 +115,7 @@ impl LineWrapper {
 
                         new_prev_c = c;
 
-                        self.width_for_char(c)
+                        character_width
                     }
                     WrapBoundaryCandidate::Element {
                         width: element_width,
@@ -124,7 +155,6 @@ impl LineWrapper {
                     if let Some(indent) = indent {
                         width += self.width_for_char(' ') * indent as f32;
                     }
-
                     return Some(Boundary::new(last_wrap_ix, indent.unwrap_or(0)));
                 }
 
@@ -630,34 +660,17 @@ impl<'a> LineFragment<'a> {
     pub fn element(width: Pixels, len_utf8: usize) -> Self {
         LineFragment::Element { width, len_utf8 }
     }
-
-    fn wrap_boundary_candidates(&self) -> impl Iterator<Item = WrapBoundaryCandidate> {
-        let text = match self {
-            LineFragment::Text { text } => text,
-            LineFragment::Element { .. } => "\0",
-        };
-        text.chars().map(move |character| {
-            if let LineFragment::Element { width, len_utf8 } = self {
-                WrapBoundaryCandidate::Element {
-                    width: *width,
-                    len_utf8: *len_utf8,
-                }
-            } else {
-                WrapBoundaryCandidate::Char { character }
-            }
-        })
-    }
 }
 
 enum WrapBoundaryCandidate {
-    Char { character: char },
+    Char { character: char, width: Pixels },
     Element { width: Pixels, len_utf8: usize },
 }
 
 impl WrapBoundaryCandidate {
     pub fn len_utf8(&self) -> usize {
         match self {
-            WrapBoundaryCandidate::Char { character } => character.len_utf8(),
+            WrapBoundaryCandidate::Char { character, .. } => character.len_utf8(),
             WrapBoundaryCandidate::Element { len_utf8: len, .. } => *len,
         }
     }
@@ -1197,6 +1210,67 @@ mod tests {
     use crate as gpui;
 
     // These seem to vary wildly based on the text system.
+    #[cfg(target_os = "macos")]
+    #[crate::test]
+    fn test_wrap_line_matches_contextually_shaped_boundaries(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let font = font("Helvetica");
+            let font_size = px(16.);
+            let text_system = WindowTextSystem::new(cx.text_system().clone());
+            let font_id = cx.text_system().resolve_font(&font);
+            let mut wrapper = LineWrapper::new(font_id, font_size, cx.text_system().clone());
+
+            for text in [
+                "abc，!!!!!!",
+                "abc，中文中文中文",
+                "abc，中文中文中文abc，中文中文中文",
+            ] {
+                let run = TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    ..Default::default()
+                };
+
+                for width in 40..=180 {
+                    let wrap_width = px(width as f32);
+                    let shaped = text_system
+                        .shape_text(text.into(), font_size, &[run.clone()], Some(wrap_width), None)
+                        .unwrap();
+                    let layout = &shaped[0].layout;
+                    let shaped_boundaries = layout
+                        .wrap_boundaries()
+                        .iter()
+                        .map(|boundary| {
+                            layout.unwrapped_layout.runs[boundary.run_ix].glyphs
+                                [boundary.glyph_ix]
+                                .index
+                        })
+                        .collect::<Vec<_>>();
+                    let wrapper_boundaries = wrapper
+                        .wrap_line(&[LineFragment::text(text)], wrap_width)
+                        .map(|boundary| boundary.ix)
+                        .collect::<Vec<_>>();
+
+                    assert_eq!(
+                        wrapper_boundaries, shaped_boundaries,
+                        "text {text:?} at wrap width {width}px"
+                    );
+
+                    let mut segment_start = 0;
+                    for segment_end in shaped_boundaries.iter().copied().chain([text.len()]) {
+                        let segment_width = layout.unwrapped_layout.x_for_index(segment_end)
+                            - layout.unwrapped_layout.x_for_index(segment_start);
+                        assert!(
+                            segment_width <= wrap_width,
+                            "text {text:?} segment {segment_start}..{segment_end} is {segment_width:?} at wrap width {wrap_width:?}"
+                        );
+                        segment_start = segment_end;
+                    }
+                }
+            }
+        });
+    }
+
     #[cfg(target_os = "macos")]
     #[crate::test]
     fn test_wrap_shaped_line(cx: &mut TestAppContext) {
